@@ -25,9 +25,8 @@ increments over big rewrites. Each milestone should produce something postable: 
 - **Budget:** ₹0 until Feb/Mar 2027. Use free tiers (Gemini free tier, local Qwen-VL on Kaggle).
   Never write code that makes paid API calls by default. Rollout counts sent to judges need a cap.
 - **Language:** Python 3.10+. The maintainer is not strong in C/C++, so don't introduce C/C++ or CUDA code.
-- **Platform:** LIBERO via LeRobot requires Linux (the `hf-libero` wheel has a Linux-only
-  platform marker). MuJoCo itself runs on macOS, but LIBERO sim work must run on
-  Linux with `MUJOCO_GL=egl` (or `osmesa`) for headless rendering.
+- **Platform:** LIBERO runs on macOS (`MUJOCO_GL=cgl`) and Linux (`MUJOCO_GL=egl` or `osmesa`).
+  Kaggle/Colab (Linux) is needed for GPU-based policy inference, not for the sim itself.
 
 ## 3. Rules for agents
 
