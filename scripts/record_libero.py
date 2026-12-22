@@ -151,21 +151,114 @@ def make_dummy_act_fn():
     return act_fn
 
 
-def make_policy_act_fn(policy_path: str):
-    """Load a HuggingFace policy and return an act_fn.
+def load_policy(policy_path: str):
+    """Load a HuggingFace policy and its processor pipelines.
 
-    This requires GPU and lerobot's policy loading infrastructure.
+    Returns (policy, libero_processor, preprocessor, postprocessor, device).
+    Requires torch and lerobot (GPU recommended).
+
+    All APIs verified against lerobot 0.4.4 source.
     """
-    # TODO(M1): implement policy loading once we have GPU access on Kaggle.
-    # The act_fn needs to:
-    #   1. Format raw_obs into the policy's expected input (images + state)
-    #   2. Run inference
-    #   3. Return a 7-dim action array
-    # For now, raise so we don't silently produce dummy-action recordings.
-    raise NotImplementedError(
-        f"Policy loading not yet implemented for '{policy_path}'. "
-        "Use without --policy to record with zero actions (dummy policy)."
+    import torch
+    from lerobot.policies.pretrained import PreTrainedPolicy
+    from lerobot.processor.env_processor import LiberoProcessorStep
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    log.info("Loading policy '%s' on %s", policy_path, device)
+
+    policy = PreTrainedPolicy.from_pretrained(policy_path)
+    policy.to(device)
+    policy.eval()
+
+    libero_processor = LiberoProcessorStep()
+
+    # Build policy pre/post processors
+    # Verified: lerobot_eval.py lines 537-549
+    from lerobot.policies.factory import make_pre_post_processors
+    preprocessor_overrides = {
+        "rename_observations_processor": {"rename_map": {}},
+    }
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy.config,
+        pretrained_path=policy_path,
+        preprocessor_overrides=preprocessor_overrides,
     )
+
+    return policy, libero_processor, preprocessor, postprocessor, device
+
+
+def make_policy_act_fn(policy, libero_processor, preprocessor, postprocessor,
+                       device, camera: str, task_description: str):
+    """Build an act_fn from a loaded policy for one task.
+
+    The act_fn accepts a raw robosuite observation dict and returns a 7-dim
+    numpy action.
+
+    The pipeline replicates the lerobot eval loop (lerobot_eval.py lines 162-185):
+      1. Format raw_obs → LiberoEnv-style observation dict
+      2. preprocess_observation() → tensor dict with observation.images.*, observation.robot_state
+      3. add task string
+      4. LiberoProcessorStep → flips images, extracts observation.state (8-dim)
+      5. SmolVLA preprocessor → rename, batch, tokenize task, normalize, device
+      6. policy.select_action(batch) → action tensor
+      7. SmolVLA postprocessor → unnormalize, cpu
+
+    All APIs verified against lerobot 0.4.4 source.
+    """
+    import torch
+    from lerobot.envs.utils import preprocess_observation
+
+    # Map from raw robosuite camera key to LiberoEnv's internal name
+    # Verified: LiberoEnv.__init__ camera_name_mapping (libero.py lines 215-220)
+    # and _format_raw_obs (line 249): maps agentview_image → "image"
+    camera_to_obs = "image"
+
+    def act_fn(raw_obs: dict) -> np.ndarray:
+        """Convert raw robosuite obs to policy input, run inference, return action."""
+        # Step 1: Format raw_obs like LiberoEnv._format_raw_obs (libero.py lines 245-293)
+        # obs_type="pixels_agent_pos" returns both images and robot_state
+        image = raw_obs[camera]
+        observation = {
+            "pixels": {camera_to_obs: image},
+            "robot_state": {
+                "eef": {
+                    "pos": raw_obs["robot0_eef_pos"],
+                    "quat": raw_obs["robot0_eef_quat"],
+                },
+                "gripper": {
+                    "qpos": raw_obs["robot0_gripper_qpos"],
+                },
+            },
+        }
+
+        # Step 2: preprocess_observation → tensor dict
+        # Verified: lerobot/envs/utils.py lines 49-110
+        observation = preprocess_observation(observation)
+
+        # Step 3: Add task string (like add_envs_task but for single env)
+        # Verified: lerobot/envs/utils.py lines 156-185
+        observation["task"] = [task_description]
+
+        # Step 4: LiberoProcessorStep → flip images, extract state
+        # Verified: lerobot/processor/env_processor.py lines 28-83
+        observation = libero_processor(observation)
+
+        # Step 5: SmolVLA preprocessor → rename, batch, tokenize, normalize, device
+        observation = preprocessor(observation)
+
+        # Step 6: Policy inference
+        with torch.inference_mode():
+            action = policy.select_action(observation)
+
+        # Step 7: Postprocess → unnormalize, cpu
+        action = postprocessor(action)
+
+        # Convert to numpy (squeeze batch dim)
+        # action shape: (1, action_dim) → (action_dim,)
+        action_np = action.squeeze(0).cpu().numpy()
+        return action_np
+
+    return act_fn
 
 
 # ---------------------------------------------------------------------------
@@ -287,11 +380,12 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Determine act_fn
+    # Load policy once (if specified); act_fn is built per-task because
+    # the task description varies.
+    policy_state = None
     if args.policy:
-        act_fn = make_policy_act_fn(args.policy)
+        policy_state = load_policy(args.policy)
     else:
-        act_fn = make_dummy_act_fn()
         log.info("Using dummy policy (zero actions)")
 
     max_steps = SUITE_MAX_STEPS.get(args.suite, 500)
@@ -321,6 +415,18 @@ def main(argv: list[str] | None = None) -> None:
         # Read obj_of_interest for target/goal
         # Verified: bddl_base_domain.py line 129, bddl_utils.py lines 94-96
         ooi = env.env.obj_of_interest
+
+        # Build act_fn for this task
+        if policy_state is not None:
+            pol, lib_proc, preproc, postproc, dev = policy_state
+            act_fn = make_policy_act_fn(
+                pol, lib_proc, preproc, postproc, dev,
+                camera=args.camera, task_description=task.language,
+            )
+            # Reset policy action queue between tasks
+            pol.reset()
+        else:
+            act_fn = make_dummy_act_fn()
 
         for ep in range(args.episodes):
             ep_seed = args.seed + tid * 1000 + ep
